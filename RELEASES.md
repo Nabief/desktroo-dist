@@ -3,6 +3,11 @@
 Ce qui change à chaque version. Chaque point est écrit pour ce qu'il vous apporte ;
 la ligne grise en dessous donne le détail technique, quand il y en a un.
 
+## 3.1.14 — 26 novembre 2026
+
+### Nouveau
+- **Jellyfin : téléchargez aussi l'application Android PIXmu.** Le menu « Applications Android » de la fenêtre Jellyfin propose maintenant ZIKmu (musique), MOVmu (films et séries) et PIXmu (photos et vidéos), chacune avec son téléchargement direct de l'APK. PIXmu apparaît aussi sur la fiche de Jellyfin dans Desktroo Apps. Les liens suivent toujours la dernière version.
+
 ## 3.1.13 — 12 novembre 2026
 
 ### Nouveau

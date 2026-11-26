@@ -10488,6 +10488,7 @@ select option{ background:#101b2e; color:#e9eef7; }
 "Applications Android pour Jellyfin : téléchargez l’APK, puis installez-le (autorisez les sources inconnues si Android le demande).": "Android apps for Jellyfin: download the APK, then install it (allow unknown sources if Android asks).",
 "Le lecteur musical pour Jellyfin sur téléphone, tablette et Android TV.": "The music player for Jellyfin on phone, tablet and Android TV.",
 "Films et séries de Jellyfin sur téléphone, tablette et Android TV.": "Jellyfin movies and shows on phone, tablet and Android TV.",
+"Photos et vidéos de Jellyfin sur téléphone, tablette et Android TV.": "Jellyfin photos and videos on phone, tablet and Android TV.",
 "Autorisez les sources inconnues si Android le demande.": "Allow unknown sources if Android asks.",
 "Derniers albums ajoutés": "Latest albums added",
 "Lecture / pause": "Play / pause",
@@ -16983,6 +16984,7 @@ select option{ background:#101b2e; color:#e9eef7; }
 "Applications Android pour Jellyfin : téléchargez l’APK, puis installez-le (autorisez les sources inconnues si Android le demande).": "Apps Android para Jellyfin: descarga el APK e instálalo (permite fuentes desconocidas si Android lo pide).",
 "Le lecteur musical pour Jellyfin sur téléphone, tablette et Android TV.": "El reproductor de música para Jellyfin en teléfono, tableta y Android TV.",
 "Films et séries de Jellyfin sur téléphone, tablette et Android TV.": "Películas y series de Jellyfin en teléfono, tableta y Android TV.",
+"Photos et vidéos de Jellyfin sur téléphone, tablette et Android TV.": "Fotos y vídeos de Jellyfin en teléfono, tableta y Android TV.",
 "Autorisez les sources inconnues si Android le demande.": "Permite fuentes desconocidas si Android lo pide.",
 "Derniers albums ajoutés": "Últimos álbumes añadidos",
 "Lecture / pause": "Reproducir / pausa",
@@ -21435,7 +21437,8 @@ function dkStoreLinksHtml(a) {
 // Applications Android de la famille « mu » (une page de versions GitHub par app). Pour en ajouter une : une ligne ici.
 var DK_ANDROID_APPS = [
   { id: 'zikmu', name: 'ZIKmu', desc: 'Le lecteur musical pour Jellyfin sur téléphone, tablette et Android TV.', url: DK_ZIKMU },
-  { id: 'movmu', name: 'MOVmu', desc: 'Films et séries de Jellyfin sur téléphone, tablette et Android TV.', url: 'https://github.com/Nabief/MOVmu-releases/releases/latest' }
+  { id: 'movmu', name: 'MOVmu', desc: 'Films et séries de Jellyfin sur téléphone, tablette et Android TV.', url: 'https://github.com/Nabief/MOVmu-releases/releases/latest' },
+  { id: 'pixmu', name: 'PIXmu', desc: 'Photos et vidéos de Jellyfin sur téléphone, tablette et Android TV.', url: 'https://github.com/Nabief/PIXmu-releases/releases/latest' }
 ];
 function dkJfZikmuPill() {
   return '<button type="button" class="dk-xp" id="dkxp-btn" onclick="dkJfAppsMenu(event)" aria-haspopup="true" aria-expanded="false" title="' + webEsc(T('Applications Android pour Jellyfin : téléchargez l’APK, puis installez-le (autorisez les sources inconnues si Android le demande).')) + '">'
@@ -31477,7 +31480,7 @@ async function tndDoUpdate() {
 // nouvelle alors que le service met encore quelques dizaines de secondes à redémarrer : c'est l'ancien qui répond,
 // et il annonce comme « disponible » la version qu'on vient d'installer. La page ne le croit donc que si la version
 // annoncée est plus récente qu'elle-même, et revérifie jusqu'à ce que le nouveau service réponde.
-var DK_PAGE_VERSION = '3.1.13';
+var DK_PAGE_VERSION = '3.1.14';
 function dkVerCmp(a, b) {   // « 2.54.0b » (bêta) précède « 2.54.0 » (stable)
   function key(v) {   // « 2.58.1b2 » : 2.58.1, bêta n° 2 — avant la stable 2.58.1, après la bêta 1
     v = String(v || '').trim();
