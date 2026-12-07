@@ -43717,6 +43717,9 @@ function dkBarApply() {
     var seen = dkMix(rgb || base.rgb, base.under, 1 - (c.t != null ? c.t : base.t) / 100);
     var tc = document.querySelector('meta[name="theme-color"]');
     if (tc) tc.setAttribute('content', dkRgbHex(seen));   // bandeau de la fenêtre quand Desktroo est installé comme application
+    // Chrome Android peint la barre système (bas de l'écran de l'application installée) avec le theme_color du
+    // manifeste, pas avec la balise : le serveur le lit dans ce cookie pour suivre le thème (clair, sombre, couleur choisie).
+    try { document.cookie = 'dk-ui-color=' + dkRgbHex(seen).replace('#', '') + '; path=/; max-age=31536000; SameSite=Lax'; } catch (e) { }
     var ink = dkLum(seen) > 0.55 ? 'dark' : 'light';
     if (ink === (dkBarLight() ? 'dark' : 'light')) bar.removeAttribute('data-ink'); else bar.setAttribute('data-ink', ink);
     // les menus de la barre gardent les couleurs du thème

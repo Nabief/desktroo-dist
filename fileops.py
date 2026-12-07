@@ -4396,11 +4396,14 @@ _PWA_ICONS = {
 }
 
 
-def _pwa_manifest():
+def _pwa_manifest(color=None):
+    # color : couleur de la barre telle que la page la voit (cookie « dk-ui-color », posé par desktroo.html). Chrome
+    # Android en peint la barre système de l'application installée ; sans elle, bleu nuit du thème sombre.
+    color = color if color and re.fullmatch(r'#[0-9a-f]{6}', color) else '#0a1220'
     icon = lambda src, sizes, kind, purpose: {'src': '/fileops' + src, 'sizes': sizes, 'type': kind, 'purpose': purpose}
     return {
         'id': '/', 'name': 'Desktroo', 'short_name': 'Desktroo', 'description': 'Le bureau web pour votre TrueNAS',
-        'start_url': '/', 'scope': '/', 'display': 'standalone', 'background_color': '#0a1220', 'theme_color': '#0a1220',
+        'start_url': '/', 'scope': '/', 'display': 'standalone', 'background_color': color, 'theme_color': color,
         'icons': [icon('/app-icon-192.png', '192x192', 'image/png', 'any'), icon('/app-icon-512.png', '512x512', 'image/png', 'any'),
                   icon('/app-icon-maskable.png', '512x512', 'image/png', 'maskable'), icon('/app-icon.svg', 'any', 'image/svg+xml', 'any')],
     }
@@ -17556,7 +17559,8 @@ class FileOpsHandler(BaseHTTPRequestHandler):
                 ctype, body = _PWA_ICONS[_pp.path]
                 cache = 'public, max-age=86400'
             else:
-                ctype, body, cache = 'application/manifest+json; charset=utf-8', json.dumps(_pwa_manifest(), ensure_ascii=False).encode('utf-8'), 'no-cache'
+                _uc = re.search(r'(?:^|;\s*)dk-ui-color=([0-9a-fA-F]{6})(?:;|$)', self.headers.get('Cookie', '') or '')
+                ctype, body, cache = 'application/manifest+json; charset=utf-8', json.dumps(_pwa_manifest('#' + _uc.group(1).lower() if _uc else None), ensure_ascii=False).encode('utf-8'), 'no-cache'
             self.send_response(200)
             self.send_header('Content-Type', ctype)
             self.send_header('Content-Length', str(len(body)))
