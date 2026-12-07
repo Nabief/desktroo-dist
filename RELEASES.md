@@ -3,6 +3,12 @@
 Ce qui change à chaque version. Chaque point est écrit pour ce qu'il vous apporte ;
 la ligne grise en dessous donne le détail technique, quand il y en a un.
 
+## 3.1.15 — 7 décembre 2026
+
+### Corrigé
+- **Thème clair sur téléphone : plus de bande noire en bas de l'écran.** Installé comme application Android, Desktroo peint maintenant la barre système du bas à la couleur de sa barre (claire en thème clair, ou votre couleur choisie), au lieu du bleu nuit du thème sombre. Après la mise à jour, ouvrez Desktroo une fois, puis réinstallez l'application pour voir le changement tout de suite (sinon Chrome l'applique sous un jour environ).
+- **Fenêtres des apps : coins du bas bien arrondis.** Le contenu des apps ne dépasse plus des coins arrondis de la fenêtre.
+
 ## 3.1.14 — 26 novembre 2026
 
 ### Nouveau

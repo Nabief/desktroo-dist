@@ -3,6 +3,12 @@
 What changes in every version. Each entry is written for what it brings you;
 the grey line underneath gives the technical detail, when there is one.
 
+## 3.1.15 — December 7, 2026
+
+### Fixed
+- **Light theme on phones: no more black band at the bottom of the screen.** Installed as an Android app, Desktroo now paints the bottom system bar in the color of its own bar (light in the light theme, or your chosen color) instead of the dark theme's navy blue. After updating, open Desktroo once, then reinstall the app to see the change right away (otherwise Chrome applies it within about a day).
+- **App windows: properly rounded bottom corners.** App content no longer spills over the window's rounded corners.
+
 ## 3.1.14 — November 26, 2026
 
 ### New
