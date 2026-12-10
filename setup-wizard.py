@@ -130,7 +130,17 @@ def _midclt(args, timeout=60):
         return 1, '', str(e)
 
 
-def configure_truenas(ssh_user):
+def current_ssh_port():
+    """Port du service SSH de TrueNAS (22 si inconnu)."""
+    rc, out, _ = _midclt(['call', 'ssh.config'])
+    try:
+        p = int(json.loads(out).get('tcpport') or 22) if rc == 0 else 22
+    except Exception:
+        p = 22
+    return p if 0 < p < 65536 else 22
+
+
+def configure_truenas(ssh_user, ssh_port=22):
     """Automatise les prérequis TrueNAS via midclt : SSH + auth mot de passe,
     et sudo NOPASSWD pour l'utilisateur. Non bloquant (avertit si échec)."""
     if not shutil.which('midclt'):
@@ -138,10 +148,15 @@ def configure_truenas(ssh_user):
         return
     emit('▸ Configuration TrueNAS (SSH + sudo) via middleware...', 'step')
 
-    # 1. SSH : autoriser l'authentification par mot de passe
-    rc, out, err = _midclt(['call', 'ssh.update', '{"passwordauth": true}'])
+    # 1. SSH : autoriser l'authentification par mot de passe (et régler le port choisi)
+    _ssh_body = {"passwordauth": True}
+    if int(ssh_port) != current_ssh_port():
+        _ssh_body["tcpport"] = int(ssh_port)
+    rc, out, err = _midclt(['call', 'ssh.update', json.dumps(_ssh_body)])
     emit('✓ SSH : auth par mot de passe activée' if rc == 0
          else f'⚠ ssh.update a échoué : {err or out}', 'ok' if rc == 0 else 'warn')
+    if rc == 0 and "tcpport" in _ssh_body:
+        emit(f'✓ SSH : port {ssh_port}', 'ok')
 
     # 2. SSH : activer le service au boot + démarrer
     _midclt(['call', 'service.update', 'ssh', '{"enable": true}'])
@@ -251,6 +266,12 @@ def run_install(config):
         truenas_host = config['truenas_host']
         ssh_user     = config['ssh_user']
         ssh_pass     = config['ssh_pass']
+        try:
+            ssh_port = int(str(config.get('ssh_port') or '22').strip())
+        except ValueError:
+            ssh_port = 0
+        if not 0 < ssh_port < 65536:
+            raise ValueError('Port SSH invalide (1 à 65535)')
         token        = config['token'] or generate_token()
         db_pass      = config.get('db_pass') or previous_db_password(install_dir) or generate_token()
 
@@ -349,7 +370,7 @@ def run_install(config):
             pass
 
         # ── 1b. Prérequis TrueNAS automatisés (SSH + sudo) ────
-        configure_truenas(ssh_user)
+        configure_truenas(ssh_user, ssh_port)
 
         # ── 2. Sauvegarde config ──────────────────────────────
         emit('▸ Sauvegarde de la configuration...', 'step')
@@ -362,6 +383,7 @@ TRUENAS_IP={truenas_ip}
 TRUENAS_HOST={truenas_host}
 SSH_USER={ssh_user}
 SSH_PASS={ssh_pass}
+SSH_PORT={ssh_port}
 FILEOPS_TOKEN={token}
 GITHUB_RAW={(config.get('github_raw') or GITHUB_RAW_DEFAULT).rstrip('/')}
 """
@@ -494,7 +516,7 @@ GITHUB_RAW={(config.get('github_raw') or GITHUB_RAW_DEFAULT).rstrip('/')}
       TRUENAS_SSH_HOST: "{truenas_ip}"
       TRUENAS_SSH_USER: "{ssh_user}"
       TRUENAS_SSH_PASS: "{ssh_pass}"
-      TRUENAS_SSH_PORT: "22"
+      TRUENAS_SSH_PORT: "{ssh_port}"
       VM_DIR: "{vm_dir}"
       ISO_DIR: "{iso_dir}"
       WEB_CONF_DIR: "{install_dir}/websites/conf.d"
@@ -1325,6 +1347,11 @@ HTML = """<!DOCTYPE html>
           <input id="ssh_pass" type="password" placeholder="••••••••" />
         </div>
       </div>
+      <div class="form-group">
+        <label>Port SSH</label>
+        <input id="ssh_port" type="number" min="1" max="65535" value="22" />
+        <div class="hint">Le port actuel de TrueNAS. Si vous en mettez un autre, l'assistant règle aussi TrueNAS. Il se change ensuite dans Desktroo, Services › SSH.</div>
+      </div>
       </section>
 
       <section class="slide" data-slide="security" hidden>
@@ -1528,6 +1555,7 @@ function cfgCheck(slide) {
   if (name === 'paths' && !_v('install_dir')) return ['install_dir', T("Répertoire d'installation obligatoire")];
   if (name === 'network' && !_v('truenas_ip')) return ['truenas_ip', T('IP TrueNAS obligatoire')];
   if (name === 'ssh' && !_v('ssh_pass')) return ['ssh_pass', T('Mot de passe SSH obligatoire')];
+  if (name === 'ssh' && (!/^[0-9]{1,5}$/.test(_v('ssh_port') || '22') || +(_v('ssh_port') || 22) < 1 || +(_v('ssh_port') || 22) > 65535)) return ['ssh_port', T('Port SSH : un nombre entre 1 et 65535')];
   if (name === 'domains') {
     var miss = ['domain_desktop', 'domain_auth'].filter(function (id) { return _v(id).indexOf('.') === -1; })[0];
     if (miss) return [miss, T('Les deux domaines sont obligatoires pour la double authentification.')];
@@ -1704,6 +1732,10 @@ fetch('/check').then(r => r.json()).then(data => {
   fetch('/ip').then(r => r.text()).then(ip => {
     document.getElementById('truenas_ip').value = ip.trim();
   });
+  // Port SSH actuel de TrueNAS
+  fetch('/sshport').then(r => r.text()).then(p => {
+    if (/^[0-9]+$/.test(p.trim())) document.getElementById('ssh_port').value = p.trim();
+  }).catch(() => {});
 
   // Auto-détecter le pool et pré-remplir les chemins
   fetch('/pools').then(r => r.json()).then(pools => {
@@ -1744,6 +1776,7 @@ function startInstall() {
     truenas_host: document.getElementById('truenas_host').value.trim() || ip,
     ssh_user:     document.getElementById('ssh_user').value.trim(),
     ssh_pass:     pass,
+    ssh_port:     document.getElementById('ssh_port').value.trim() || '22',
     token:        document.getElementById('token').value.trim(),
     desk_user:      document.getElementById('desk_user').value.trim(),
     desk_pass:      document.getElementById('desk_pass').value.trim(),
@@ -1829,6 +1862,11 @@ I18N_EN = r"""{
 "— utilise 📁 pour en choisir un autre.": "— use 📁 to choose another one.",
 "IP TrueNAS obligatoire": "TrueNAS IP is required",
 "Mot de passe SSH obligatoire": "SSH password is required",
+"Port SSH": "SSH port",
+"Le port actuel de TrueNAS. Si vous en mettez un autre, l'assistant règle aussi TrueNAS. Il se change ensuite dans Desktroo, Services › SSH.": "TrueNAS's current port. If you enter another one, the wizard sets TrueNAS too. You can change it later in Desktroo, Services › SSH.",
+"Port SSH : un nombre entre 1 et 65535": "SSH port: a number between 1 and 65535",
+"✓ SSH : port {0}": "✓ SSH: port {0}",
+"Port SSH invalide (1 à 65535)": "Invalid SSH port (1 to 65535)",
 "Teste le SMTP (il doit réussir) avant de lancer, ou laisse le mot de passe SMTP vide pour utiliser le fichier local.": "Test the SMTP settings (the test must succeed) before starting, or leave the SMTP password empty to use the local file.",
 "✅ Installation terminée — vérifie le journal ci-dessus, puis clique « Continuer ».": "✅ Installation complete — check the log above, then click “Continue”.",
 "Assistant d'installation": "Setup wizard",
@@ -2001,6 +2039,11 @@ I18N_ES = r"""{
 "— utilise 📁 pour en choisir un autre.": "— usa 📁 para elegir otro.",
 "IP TrueNAS obligatoire": "La IP de TrueNAS es obligatoria",
 "Mot de passe SSH obligatoire": "La contraseña SSH es obligatoria",
+"Port SSH": "Puerto SSH",
+"Le port actuel de TrueNAS. Si vous en mettez un autre, l'assistant règle aussi TrueNAS. Il se change ensuite dans Desktroo, Services › SSH.": "El puerto actual de TrueNAS. Si pone otro, el asistente también configura TrueNAS. Luego se cambia en Desktroo, Servicios › SSH.",
+"Port SSH : un nombre entre 1 et 65535": "Puerto SSH: un número entre 1 y 65535",
+"✓ SSH : port {0}": "✓ SSH: puerto {0}",
+"Port SSH invalide (1 à 65535)": "Puerto SSH no válido (1 a 65535)",
 "Teste le SMTP (il doit réussir) avant de lancer, ou laisse le mot de passe SMTP vide pour utiliser le fichier local.": "Prueba el SMTP (la prueba debe superarse) antes de empezar o deja vacía la contraseña SMTP para usar el archivo local.",
 "✅ Installation terminée — vérifie le journal ci-dessus, puis clique « Continuer ».": "✅ Instalación terminada — revisa el registro de arriba y haz clic en «Continuar».",
 "Assistant d'installation": "Asistente de instalación",
@@ -2628,6 +2671,8 @@ class WizardHandler(http.server.BaseHTTPRequestHandler):
             self._json(check_prerequisites())
         elif self.path == '/ip':
             self._text(get_local_ip())
+        elif self.path == '/sshport':
+            self._text(str(current_ssh_port()))
         elif self.path == '/pools':
             self._json(list_pools())
         elif self.path == '/events':

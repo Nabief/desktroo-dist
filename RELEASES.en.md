@@ -3,6 +3,12 @@
 What changes in every version. Each entry is written for what it brings you;
 the grey line underneath gives the technical detail, when there is one.
 
+## 3.1.16 — December 10, 2026
+
+### New
+- **Choose TrueNAS's SSH port.** The setup wizard asks for the SSH port, pre-filled with TrueNAS's, and sets TrueNAS if you pick another one. Once Desktroo is installed, change it in Services › SSH: TrueNAS moves to the new port and Desktroo follows on its own (terminal, containers, virtual machines). If it cannot connect, the previous port is restored. A port changed directly in the TrueNAS interface is picked up the next time the desktop starts.
+  > Followed port kept in data/ssh.json, taking priority over the compose's `TRUENAS_SSH_PORT`. fileops routes `GET /ssh/port` and `POST /ssh/port` (waits for the port, tries a connection with Desktroo's account, switches SSH connections). Wizard and install.sh: `TRUENAS_SSH_PORT` and `SSH_PORT` in /etc/desktroo/config.env, `ssh.update tcpport` when the port changes.
+
 ## 3.1.15 — December 7, 2026
 
 ### Fixed

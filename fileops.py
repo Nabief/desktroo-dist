@@ -81,12 +81,45 @@ def _resolve_ssh_host():
     return (conf if conf.lower() != 'auto' else (gw or conf)), False
 
 
+# MDM-SSH-PORT-V1 (3.1.16) : un port SSH changé depuis Desktroo (Services › SSH) est gardé dans data/ssh.json et
+# l'emporte sur TRUENAS_SSH_PORT, qui reste celui de l'installation. Si ce port ne répond plus mais celui de
+# l'installation oui (port remis à la main dans TrueNAS), on revient à ce dernier.
+SSH_PORT_ENV = SSH_PORT_N
+
+
+def _ssh_port_file():
+    d = os.environ.get('ACCESS_DATA_DIR') or (os.path.join(os.environ.get('APP_DIR', ''), 'data') if os.environ.get('APP_DIR')
+                                              else '/mnt/Truenas_Stockage/apps/desktop/data')
+    return os.path.join(d, 'ssh.json')
+
+
+def _ssh_port_saved():
+    try:
+        with open(_ssh_port_file(), encoding='utf-8') as fh:
+            p = int((json.load(fh) or {}).get('port') or 0)
+        return p if 0 < p < 65536 else 0
+    except Exception:
+        return 0
+
+
+def _ssh_port_boot():
+    saved = _ssh_port_saved()
+    if not saved or saved == SSH_PORT_ENV:
+        return SSH_PORT_ENV
+    hosts = [h for h in (SSH_HOST_CONF if SSH_HOST_CONF.lower() != 'auto' else '', _container_gateway()) if h]
+    for p in (saved, SSH_PORT_ENV):
+        if any(_tcp_ok(h, p) for h in hosts):
+            return p
+    return saved
+
+
+SSH_PORT_N = _ssh_port_boot()
 SSH_HOST, SSH_VIA_GATEWAY = _resolve_ssh_host()
 VM_DIR     = os.environ.get('VM_DIR',  '/mnt/Truenas_Stockage/vms')
 ISO_DIR    = os.environ.get('ISO_DIR', '/mnt/Truenas_Stockage')
 
 # ── Version & mise à jour ─────────────────────────────────────────────────────
-APP_VERSION = '3.1.15'
+APP_VERSION = '3.1.16'
 APP_DIR     = os.environ.get('APP_DIR', '')  # dossier d'install (contient fileops.py, HTML…)
 GITHUB_RAW  = os.environ.get('GITHUB_RAW', 'https://raw.githubusercontent.com/Nabief/desktroo-dist/main').rstrip('/')
 
@@ -431,6 +464,74 @@ def _ssh_get():
     client.connect(SSH_HOST, port=SSH_PORT_N, username=SSH_USER, password=SSH_PASS,
                    timeout=10, auth_timeout=15, banner_timeout=15)
     return client
+
+def _ssh_pool_flush():
+    """Ferme les connexions SSH gardées en réserve (après un changement de port)."""
+    with _ssh_lock:
+        old = list(_ssh_pool)
+        del _ssh_pool[:]
+    for c in old:
+        try:
+            c.close()
+        except Exception:
+            pass
+
+
+def _ssh_port_switch(port, wait=40):
+    """MDM-SSH-PORT-V1 : suit le NAS sur un nouveau port SSH. Attend qu'il réponde, vérifie la connexion avec le
+    compte de Desktroo, bascule les connexions et enregistre le port. Lève ValueError / RuntimeError sinon."""
+    global SSH_PORT_N
+    try:
+        port = int(port)
+    except Exception:
+        raise ValueError('Port SSH invalide.')
+    if not 0 < port < 65536:
+        raise ValueError('Le port SSH doit être compris entre 1 et 65535.')
+    import time as _t
+    end, ok = _t.time() + max(1, int(wait)), False
+    while _t.time() < end:
+        if _tcp_ok(SSH_HOST, port, timeout=2):
+            ok = True
+            break
+        _t.sleep(1)
+    if not ok:
+        raise RuntimeError('le NAS ne répond pas en SSH sur le port %d' % port)
+    if not _HAS_PARAMIKO:
+        raise RuntimeError('paramiko non disponible — relancez le container')
+    err = ''
+    for _ in range(5):   # sshd vient peut-être de redémarrer : quelques essais
+        c = paramiko.SSHClient()
+        c.set_missing_host_key_policy(paramiko.AutoAddPolicy())
+        try:
+            c.connect(SSH_HOST, port=port, username=SSH_USER, password=SSH_PASS, timeout=10, auth_timeout=15, banner_timeout=15)
+            err = ''
+            break
+        except Exception as e:
+            err = str(e) or e.__class__.__name__
+            _t.sleep(2)
+        finally:
+            try:
+                c.close()
+            except Exception:
+                pass
+    if err:
+        raise RuntimeError('connexion SSH refusée sur le port %d : %s' % (port, err[:200]))
+    SSH_PORT_N = port
+    _ssh_pool_flush()
+    try:
+        f = _ssh_port_file()
+        os.makedirs(os.path.dirname(f), exist_ok=True)
+        if port == SSH_PORT_ENV:
+            if os.path.exists(f):
+                os.remove(f)
+        else:
+            with open(f, 'w', encoding='utf-8') as fh:
+                json.dump({'port': port, 'at': int(_t.time())}, fh)
+    except Exception as e:
+        log.warning('port SSH %d non enregistré : %s', port, e)
+    log.info('SSH : Desktroo passe maintenant par le port %d', port)
+    return {'ok': True, 'port': port}
+
 
 def _ssh_put(client):
     """Return a client to the pool (if healthy)."""
@@ -9242,7 +9343,7 @@ def _lic_is_readonly():
 
 
 # Routes POST dont l'écriture reste autorisée même en lecture seule (on doit pouvoir signaler un problème sans abonnement).
-_LIC_READONLY_ALLOW_POST = {'/license/activate', '/license/activate-key', '/license/refresh', '/report', '/terms/accept',
+_LIC_READONLY_ALLOW_POST = {'/ssh/port', '/license/activate', '/license/activate-key', '/license/refresh', '/report', '/terms/accept',
                             '/uninstall/run', '/store/uninstall', '/store/start', '/store/access', '/store/wake', '/store/idle',
                             '/dkbackup/run', '/dkbackup/settings', '/dkbackup/delete', '/dkbackup/restore', '/dkbackup/restore-local'}
 
@@ -17672,6 +17773,10 @@ class FileOpsHandler(BaseHTTPRequestHandler):
             except (BrokenPipeError, ConnectionResetError):
                 pass
             return
+        # MDM-SSH-PORT-V1 : port SSH suivi par Desktroo
+        if path == '/ssh/port':
+            self._json(200, {'port': SSH_PORT_N, 'install_port': SSH_PORT_ENV, 'reachable': _tcp_ok(SSH_HOST, SSH_PORT_N, timeout=2)})
+            return
         # MDM-LICENSE-V1 : état de la licence / essai
         if path == '/license/status':
             try:
@@ -18430,6 +18535,14 @@ class FileOpsHandler(BaseHTTPRequestHandler):
                 self._json(400, {'error': str(e)})
             except Exception as e:
                 self._json(502, {'error': str(e)})
+            return
+        if path == '/ssh/port':   # MDM-SSH-PORT-V1
+            try:
+                self._json(200, _ssh_port_switch((self._body() or {}).get('port'), wait=40))
+            except ValueError as e:
+                self._json(400, {'ok': False, 'error': str(e)})
+            except Exception as e:
+                self._json(502, {'ok': False, 'error': str(e)})
             return
         if path == '/uninstall/run':
             try:

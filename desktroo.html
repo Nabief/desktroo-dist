@@ -4248,6 +4248,11 @@ select option{ background:#101b2e; color:#e9eef7; }
      Voir le bloc « dk-i18n » juste après, et tools/i18n pour l'outil de contrôle. -->
 <script type="application/json" id="dk-i18n-en">
 {
+"Desktroo passera tout seul par le port {0}. Vos autres accès SSH (PuTTY, WinSCP, redirection de port sur la box) devront l'utiliser aussi.": "Desktroo will switch to port {0} on its own. Your other SSH access (PuTTY, WinSCP, port forwarding on your router) will need to use it too.",
+"Desktroo passe par SSH, avec un mot de passe, pour le terminal, les conteneurs et les machines virtuelles. Sans connexion par mot de passe, ou si l'interface qu'il utilise n'est plus écoutée, ces fonctions s'arrêtent.": "Desktroo uses SSH, with a password, for the terminal, containers and virtual machines. Without password login, or if the interface it uses is no longer listened on, these features stop.",
+"Ce service Desktroo ne sait pas encore suivre le port SSH : mettez Desktroo à jour.": "This Desktroo service cannot follow the SSH port yet: update Desktroo.",
+"Desktroo n'a pas pu se connecter au NAS sur le port {0}, l'ancien port {1} est remis. {2}": "Desktroo could not connect to the NAS on port {0}, so the previous port {1} was restored. {2}",
+"Desktroo passe maintenant par le port SSH {0} du NAS.": "Desktroo now uses SSH port {0} on the NAS.",
 "Voir la série": "See the series",
 "Cliquer pour copier": "Click to copy",
 "Cette app est en test : l’installer demande d’être inscrit au programme bêta (« À propos » › « Programme bêta »), réservé aux installations qui ont une clé gratuite.": "This app is in testing: installing it requires joining the beta programme (“About” › “Beta programme”), which is for installations with a free key.",
@@ -10706,6 +10711,11 @@ select option{ background:#101b2e; color:#e9eef7; }
      au dictionnaire anglais doit l'être ici aussi (« node tools/i18n/i18n.js check » compte ce qui manque). -->
 <script type="application/json" id="dk-i18n-es">
 {
+"Desktroo passera tout seul par le port {0}. Vos autres accès SSH (PuTTY, WinSCP, redirection de port sur la box) devront l'utiliser aussi.": "Desktroo pasará solo al puerto {0}. Sus otros accesos SSH (PuTTY, WinSCP, redirección de puertos en el router) también tendrán que usarlo.",
+"Desktroo passe par SSH, avec un mot de passe, pour le terminal, les conteneurs et les machines virtuelles. Sans connexion par mot de passe, ou si l'interface qu'il utilise n'est plus écoutée, ces fonctions s'arrêtent.": "Desktroo usa SSH, con contraseña, para el terminal, los contenedores y las máquinas virtuales. Sin inicio de sesión por contraseña, o si la interfaz que usa deja de escucharse, estas funciones se detienen.",
+"Ce service Desktroo ne sait pas encore suivre le port SSH : mettez Desktroo à jour.": "Este servicio de Desktroo aún no puede seguir el puerto SSH: actualice Desktroo.",
+"Desktroo n'a pas pu se connecter au NAS sur le port {0}, l'ancien port {1} est remis. {2}": "Desktroo no pudo conectarse al NAS en el puerto {0}; se ha restaurado el puerto anterior {1}. {2}",
+"Desktroo passe maintenant par le port SSH {0} du NAS.": "Desktroo usa ahora el puerto SSH {0} del NAS.",
 "Voir la série": "Ver la serie",
 "Cliquer pour copier": "Haz clic para copiar",
 "Cette app est en test : l’installer demande d’être inscrit au programme bêta (« À propos » › « Programme bêta »), réservé aux installations qui ont une clé gratuite.": "Esta app está en pruebas: instalarla requiere unirse al programa beta («Acerca de» › «Programa beta»), reservado a las instalaciones con una clave gratuita.",
@@ -18680,6 +18690,17 @@ function enterDesktop(sysInfo) {
 // ===========================
 // DESKTOP INIT
 // ===========================
+// MDM-SSH-PORT-V1 : port SSH changé dans l'interface de TrueNAS : Desktroo ne le joint plus, il se cale dessus.
+async function dkSshPortSync() {
+  try {
+    var st = await fileops('GET', 'ssh/port');
+    if (!st || st.reachable) return;
+    var c = await wsCall('ssh.config', [], 30000), p = Number(c && c.tcpport);
+    if (!p || p === Number(st.port)) return;
+    await fileops('POST', 'ssh/port', { port: p });
+    toast('✅ ' + Tf('Desktroo passe maintenant par le port SSH {0} du NAS.', p), 8000);
+  } catch (_) {}
+}
 function initDesktop(sysInfo) {
   updateUserUI();
   if (sysInfo) {
@@ -18700,6 +18721,7 @@ function initDesktop(sysInfo) {
   try { dkStoreBoot(); } catch (_) {}   // MDM-STORE-V1 : icône du Magasin et apps installées
   try { dkKioskStart(); } catch (_) {}
   setTimeout(function() { try { dkKioskIconSync(); } catch (_) {} }, 9000);
+  setTimeout(function() { dkSshPortSync(); }, 6000);   // MDM-SSH-PORT-V1
   tndLoadConfig();
   tndWatchStart();
   setupContextMenu();
@@ -20582,7 +20604,7 @@ async function fileops(method, endpoint, body, _retried) {
   if (DK_UNINSTALLED) return new Promise(function() {});   // le service s'en va : plus aucun appel, plus aucune erreur affichée
   // En lecture seule, quatre envois restent permis : activer une licence, signaler un problème, accepter la licence d'utilisation,
   // et désinstaller (un abonnement expiré ne doit pas empêcher de partir).
-  if (_licReadonly && method !== 'GET' && ['license/activate', 'report', 'terms/accept', 'uninstall/run', 'store/uninstall', 'store/start', 'store/access', 'dkbackup/run', 'dkbackup/settings', 'dkbackup/delete', 'dkbackup/restore-local'].indexOf(String(endpoint).split('?')[0].replace(/^\/+/, '')) < 0) {
+  if (_licReadonly && method !== 'GET' && ['ssh/port', 'license/activate', 'report', 'terms/accept', 'uninstall/run', 'store/uninstall', 'store/start', 'store/access', 'dkbackup/run', 'dkbackup/settings', 'dkbackup/delete', 'dkbackup/restore-local'].indexOf(String(endpoint).split('?')[0].replace(/^\/+/, '')) < 0) {
     licBlockToast();
     throw new Error('LICENSE_READONLY');
   }
@@ -31480,7 +31502,7 @@ async function tndDoUpdate() {
 // nouvelle alors que le service met encore quelques dizaines de secondes à redémarrer : c'est l'ancien qui répond,
 // et il annonce comme « disponible » la version qu'on vient d'installer. La page ne le croit donc que si la version
 // annoncée est plus récente qu'elle-même, et revérifie jusqu'à ce que le nouveau service réponde.
-var DK_PAGE_VERSION = '3.1.15';
+var DK_PAGE_VERSION = '3.1.16';
 function dkVerCmp(a, b) {   // « 2.54.0b » (bêta) précède « 2.54.0 » (stable)
   function key(v) {   // « 2.58.1b2 » : 2.58.1, bêta n° 2 — avant la stable 2.58.1, après la bêta 1
     v = String(v || '').trim();
@@ -38768,11 +38790,27 @@ function svSpec(name) {
       { k: 'weak_ciphers', l: T('Chiffrements anciens acceptés'), t: 'multi', mono: 1, opts: [['AES128-CBC', 'AES128-CBC'], ['NONE', 'NONE']], h: T('À laisser décochés, sauf pour un très vieux client.') },
       { k: 'options', l: T('Options supplémentaires'), t: 'area', h: T('Lignes de sshd_config, que TrueNAS ne vérifie pas.') } ] } ],
     // Desktroo passe lui-même par SSH : le prévenir vaut mieux que le découvrir.
-    confirm: function(b) {
-      if (b.tcpport === undefined && b.passwordauth !== false && b.bindiface === undefined) return null;
-      return { html: T('Changer l\'accès SSH du NAS ?') + '<br><span style="font-size:12px;color:var(--text-dim);">'
-        + T('Desktroo passe par SSH, avec un mot de passe, pour le terminal, les conteneurs et les machines virtuelles. Après ce changement, ces fonctions s\'arrêtent tant que l\'installation de Desktroo n\'est pas relancée avec le nouveau réglage.')
-        + '</span>', ok: T('Changer'), icon: '⚠️' }; } };
+    confirm: function(b, cfg) {
+      var port = b.tcpport !== undefined && Number(b.tcpport) !== Number((cfg || {}).tcpport);
+      var risky = b.passwordauth === false || b.bindiface !== undefined;
+      if (!port && !risky) return null;
+      var dim = function(t) { return '<br><span style="font-size:12px;color:var(--text-dim);">' + t + '</span>'; };
+      return { html: T('Changer l\'accès SSH du NAS ?')
+        + (port ? dim(Tf('Desktroo passera tout seul par le port {0}. Vos autres accès SSH (PuTTY, WinSCP, redirection de port sur la box) devront l\'utiliser aussi.', b.tcpport)) : '')
+        + (risky ? dim(T('Desktroo passe par SSH, avec un mot de passe, pour le terminal, les conteneurs et les machines virtuelles. Sans connexion par mot de passe, ou si l\'interface qu\'il utilise n\'est plus écoutée, ces fonctions s\'arrêtent.')) : ''),
+        ok: T('Changer'), icon: '⚠️' }; },
+    // MDM-SSH-PORT-V1 : TrueNAS change de port, puis Desktroo le suit ; s'il n'y arrive pas, l'ancien port revient.
+    run: async function(body, v, cfg) {
+      var old = Number((cfg || {}).tcpport) || 22, port = body.tcpport !== undefined ? Number(body.tcpport) : old;
+      var r = await wsCall('ssh.update', [body], 180000);
+      if (port === old) return r;
+      try { await fileops('POST', 'ssh/port', { port: port }); }
+      catch (e) {
+        if (e && e.status === 404) { toast('⚠️ ' + T('Ce service Desktroo ne sait pas encore suivre le port SSH : mettez Desktroo à jour.'), 10000); return r; }
+        try { await wsCall('ssh.update', [{ tcpport: old }], 180000); await fileops('POST', 'ssh/port', { port: old }); } catch (_) {}
+        throw new Error(Tf('Desktroo n\'a pas pu se connecter au NAS sur le port {0}, l\'ancien port {1} est remis. {2}', port, old, wmErr(e)));
+      }
+      return r; } };
 
   if (name === 'ftp') {
     var tls = function(v) { return !!v.tls; };
