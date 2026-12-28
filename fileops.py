@@ -119,7 +119,7 @@ VM_DIR     = os.environ.get('VM_DIR',  '/mnt/Truenas_Stockage/vms')
 ISO_DIR    = os.environ.get('ISO_DIR', '/mnt/Truenas_Stockage')
 
 # ── Version & mise à jour ─────────────────────────────────────────────────────
-APP_VERSION = '3.1.16'
+APP_VERSION = '3.1.17b'
 APP_DIR     = os.environ.get('APP_DIR', '')  # dossier d'install (contient fileops.py, HTML…)
 GITHUB_RAW  = os.environ.get('GITHUB_RAW', 'https://raw.githubusercontent.com/Nabief/desktroo-dist/main').rstrip('/')
 
@@ -14889,6 +14889,13 @@ def _cam_save_list(l):
     _store_fields_set(STORE_CAM_ID, f)
 
 
+def _cam_store(l):
+    """Enregistre la liste sans rien envoyer à Frigate (noms des positions, patrouille…) : l'empreinte de sa configuration ne bouge pas."""
+    f = _store_fields_get(STORE_CAM_ID)
+    f['cams'] = json.dumps(l, ensure_ascii=False)
+    _store_fields_set(STORE_CAM_ID, f)
+
+
 def _cam_yaml_str(s):
     return json.dumps(str(s), ensure_ascii=False)   # JSON est du YAML valide : aucune injection possible
 
@@ -14922,7 +14929,505 @@ def _cam_onvif(c):
     return m.group(3), max(1, min(65535, port)), user, pw
 
 
-_CAM_PTZ_CMD = re.compile(r'^(MOVE_LEFT|MOVE_RIGHT|MOVE_UP|MOVE_DOWN|ZOOM_IN|ZOOM_OUT|STOP|preset_[A-Za-z0-9 _.\-]{1,60})$')
+_CAM_PTZ_CMD = re.compile(r'^(MOVE_LEFT|MOVE_RIGHT|MOVE_UP|MOVE_DOWN|ZOOM_IN|ZOOM_OUT|STOP|preset_[^\x00-\x1f]{1,80})$')
+_CAM_ZONE = 'desktroo_suivi'
+_CAM_ZOOMING = ('disabled', 'absolute', 'relative')
+_CAM_CALIB_MAX = 600   # au-delà, la calibration est déclarée en échec
+
+
+def _cam_track(c):
+    """Réglages de suivi automatique d'une caméra, valeurs par défaut comprises."""
+    t = c.get('track') if isinstance(c.get('track'), dict) else {}
+    try:
+        factor = max(0.1, min(0.75, float(t.get('factor') or 0.3)))
+    except (TypeError, ValueError):
+        factor = 0.3
+    try:
+        delay = max(3, min(300, int(t.get('delay') or 10)))
+    except (TypeError, ValueError):
+        delay = 10
+    return {'on': bool(t.get('on')), 'zoom': t.get('zoom') if t.get('zoom') in _CAM_ZOOMING else 'disabled', 'factor': factor, 'ret': str(t.get('ret') or '')[:80],
+            'delay': delay, 'objects': [x for x in (t.get('objects') or ['person']) if x in _CAM_OBJ_ALLOWED] or ['person']}
+
+
+def _cam_track_active(c):
+    """Le suivi demande une caméra motorisée, la détection et une position de retour."""
+    t = _cam_track(c)
+    return bool(t['on'] and t['ret'] and c.get('detect') and c.get('on', True) is not False and _cam_onvif(c))
+
+
+def _cam_patrol(c):
+    p = c.get('patrol') if isinstance(c.get('patrol'), dict) else {}
+    steps = []
+    for x in (p.get('steps') if isinstance(p.get('steps'), list) else [])[:40]:
+        if isinstance(x, dict) and str(x.get('p') or '').strip():
+            try:
+                sec = max(5, min(3600, int(x.get('s') or 20)))
+            except (TypeError, ValueError):
+                sec = 20
+            steps.append({'p': str(x['p'])[:80], 's': sec})
+    hm = re.compile(r'^([01]\d|2[0-3]):[0-5]\d$')
+    a, z = str(p.get('from') or ''), str(p.get('to') or '')
+    if not (hm.match(a) and hm.match(z)) or a == z:
+        a = z = ''
+    return {'on': bool(p.get('on')) and bool(steps), 'steps': steps, 'from': a, 'to': z}
+
+
+# ── MDM-CAM-ONVIF-V1 : échanges ONVIF directs avec une caméra motorisée ──
+# Le moteur ne sait ni enregistrer une position, ni régler la vitesse, et ne relit les positions qu'à son démarrage :
+# Desktroo parle donc lui-même à la caméra. Si elle ne lui répond pas, les ordres repassent par le moteur.
+class _CamOnvifError(RuntimeError):
+    pass
+
+
+_ONV_SOAP = 'http://www.w3.org/2003/05/soap-envelope'
+_ONV_TPTZ, _ONV_TRT, _ONV_TDS = 'http://www.onvif.org/ver20/ptz/wsdl', 'http://www.onvif.org/ver10/media/wsdl', 'http://www.onvif.org/ver10/device/wsdl'
+_ONV_TT = 'http://www.onvif.org/ver10/schema'
+
+
+def _onv_esc(v):
+    import xml.sax.saxutils as _sx
+    return _sx.escape(str(v), {'"': '&quot;'})
+
+
+def _onv_all(root, name):
+    return [e for e in root.iter() if isinstance(e.tag, str) and e.tag.rsplit('}', 1)[-1] == name]
+
+
+def _onv_child(el, name):
+    for e in (el if el is not None else []):
+        if isinstance(e.tag, str) and e.tag.rsplit('}', 1)[-1] == name:
+            return e
+    return None
+
+
+class _CamOnvif:
+    """Une caméra : adresses de ses services, profil motorisé et décalage d'horloge, gardés entre deux ordres."""
+
+    def __init__(self, host, port, user, pw):
+        self.host, self.port, self.user, self.pw = host, port, user, pw
+        self.skew, self.media, self.ptz, self.profile, self.cfgtok = 0.0, '', '', '', ''
+        self.lock = _threading.RLock()
+        self.ready = False
+
+    def _url(self, xaddr):
+        # seul le chemin annoncé est repris : une caméra derrière un NAT, ou mal réglée, annonce souvent une autre adresse
+        u = urlparse(str(xaddr or ''))
+        return 'http://%s:%d%s' % (self.host, self.port, (u.path or '/onvif/device_service') + ('?' + u.query if u.query else ''))
+
+    def call(self, url, body, auth=True, timeout=6):
+        import urllib.request as _ur, urllib.error as _ue, base64 as _b, hashlib as _h, xml.etree.ElementTree as _ET
+        head = ''
+        if auth and self.user:
+            nonce = os.urandom(16)
+            created = _login_time.strftime('%Y-%m-%dT%H:%M:%SZ', _login_time.gmtime(_login_time.time() + self.skew))
+            dig = _b.b64encode(_h.sha1(nonce + created.encode() + self.pw.encode('utf-8')).digest()).decode()
+            wss = 'http://docs.oasis-open.org/wss/2004/01/oasis-200401-wss-'
+            head = ('<s:Header><w:Security s:mustUnderstand="1" xmlns:w="%swssecurity-secext-1.0.xsd" xmlns:u="%swssecurity-utility-1.0.xsd"><w:UsernameToken><w:Username>%s</w:Username>'
+                    '<w:Password Type="%susername-token-profile-1.0#PasswordDigest">%s</w:Password><w:Nonce EncodingType="%ssoap-message-security-1.0#Base64Binary">%s</w:Nonce>'
+                    '<u:Created>%s</u:Created></w:UsernameToken></w:Security></s:Header>') % (wss, wss, _onv_esc(self.user), wss, dig, wss, _b.b64encode(nonce).decode(), created)
+        xml = '<?xml version="1.0" encoding="utf-8"?><s:Envelope xmlns:s="%s">%s<s:Body>%s</s:Body></s:Envelope>' % (_ONV_SOAP, head, body)
+        hs = [_ur.ProxyHandler({})]
+        if auth and self.user:   # certaines caméras veulent en plus l'authentification HTTP
+            pm = _ur.HTTPPasswordMgrWithDefaultRealm()
+            pm.add_password(None, 'http://%s:%d/' % (self.host, self.port), self.user, self.pw)
+            hs.append(_ur.HTTPDigestAuthHandler(pm))
+        req = _ur.Request(url, data=xml.encode('utf-8'), method='POST', headers={'Content-Type': 'application/soap+xml; charset=utf-8'})
+        try:
+            with _ur.build_opener(*hs).open(req, timeout=timeout) as r:
+                raw = r.read(4 * 1024 * 1024)
+        except _ue.HTTPError as e:
+            try:
+                raw = e.read(65536)
+            except Exception:
+                raw = b''
+            if e.code == 401 or b'NotAuthorized' in raw or b'FailedAuthentication' in raw:
+                raise _CamOnvifError('identifiant ou mot de passe ONVIF refusé')
+            if b'Fault' not in raw:
+                raise _CamOnvifError('HTTP %d' % e.code)
+        except Exception as e:
+            raise _CamOnvifError(str(getattr(e, 'reason', '') or e)[:100] or 'pas de réponse')
+        if b'<!DOCTYPE' in raw or b'<!ENTITY' in raw:
+            raise _CamOnvifError('réponse illisible')
+        try:
+            root = _ET.fromstring(raw)
+        except _ET.ParseError:
+            raise _CamOnvifError('réponse illisible')
+        if _onv_all(root, 'Fault'):
+            if b'NotAuthorized' in raw or b'FailedAuthentication' in raw:
+                raise _CamOnvifError('identifiant ou mot de passe ONVIF refusé')
+            tx = [t.text for t in _onv_all(root, 'Text') if t.text] or ['ordre refusé']
+            raise _CamOnvifError(tx[0].strip()[:120])
+        return root
+
+    def open(self):
+        with self.lock:
+            if self.ready:
+                return self
+            dev = self._url('')
+            try:   # l'heure de la caméra sert à signer les ordres : un écart de quelques secondes suffit à les faire refuser
+                r = self.call(dev, '<GetSystemDateAndTime xmlns="%s"/>' % _ONV_TDS, auth=False, timeout=4)
+                u = (_onv_all(r, 'UTCDateTime') or [None])[0]
+                if u is not None:
+                    g = lambda n: int((_onv_all(u, n)[0].text or '0').strip())
+                    import calendar as _cal
+                    self.skew = _cal.timegm((g('Year'), g('Month'), g('Day'), g('Hour'), g('Minute'), g('Second'), 0, 0, 0)) - _login_time.time()
+            except (_CamOnvifError, IndexError, ValueError) as e:
+                if isinstance(e, _CamOnvifError) and re.search(r'timed out|refused|unreachable|No route|resolve|not known', str(e)):
+                    raise
+            r = self.call(dev, '<GetCapabilities xmlns="%s"><Category>All</Category></GetCapabilities>' % _ONV_TDS)
+            def xa(n):
+                for e in _onv_all(r, n):
+                    x = _onv_child(e, 'XAddr')
+                    if x is not None and x.text:
+                        return self._url(x.text.strip())
+                return ''
+            self.media, self.ptz = xa('Media'), xa('PTZ')
+            if not self.media or not self.ptz:
+                raise _CamOnvifError('cette caméra n’annonce pas de commande motorisée')
+            r = self.call(self.media, '<GetProfiles xmlns="%s"/>' % _ONV_TRT)
+            for p in _onv_all(r, 'Profiles'):
+                pc = _onv_child(p, 'PTZConfiguration')
+                if pc is not None and _onv_child(p, 'VideoEncoderConfiguration') is not None:
+                    self.profile, self.cfgtok = p.get('token') or '', pc.get('token') or ''
+                    break
+            if not self.profile:
+                raise _CamOnvifError('aucun profil motorisé')
+            self.ready = True
+            return self
+
+    def _ptz(self, op, inner='', timeout=6):
+        self.open()
+        return self.call(self.ptz, '<t:%s xmlns:t="%s" xmlns:tt="%s">%s</t:%s>' % (op, _ONV_TPTZ, _ONV_TT, inner, op), timeout=timeout)
+
+    def _prof(self):
+        self.open()
+        return '<t:ProfileToken>%s</t:ProfileToken>' % _onv_esc(self.profile)
+
+    def presets(self):
+        out, seen = [], set()
+        for p in _onv_all(self._ptz('GetPresets', self._prof()), 'Preset'):
+            tok = p.get('token') or ''
+            if not tok:
+                continue
+            n = _onv_child(p, 'Name')
+            name = (n.text or '') if n is not None else ''
+            key = (name or 'preset %s' % tok).lower()   # même nom que dans le moteur (minuscules), pour la position de retour du suivi
+            dup = key in seen
+            if dup:
+                key = '%s#%s' % (key, tok)
+            seen.add(key)
+            out.append({'k': key[:80], 'name': name.strip() or 'preset %s' % tok, 'tok': tok, 'dup': dup})
+        return out
+
+    def goto(self, tok):
+        self._ptz('GotoPreset', self._prof() + '<t:PresetToken>%s</t:PresetToken>' % _onv_esc(tok))
+
+    def move(self, x, y, z):
+        v = ''
+        if x or y:
+            v += '<tt:PanTilt x="%.2f" y="%.2f"/>' % (x, y)
+        if z:
+            v += '<tt:Zoom x="%.2f"/>' % z
+        self._ptz('ContinuousMove', self._prof() + '<t:Velocity>%s</t:Velocity>' % v)
+
+    def stop(self):
+        self._ptz('Stop', self._prof() + '<t:PanTilt>true</t:PanTilt><t:Zoom>true</t:Zoom>')
+
+    def set_preset(self, name, tok=''):
+        r = self._ptz('SetPreset', self._prof() + ('<t:PresetName>%s</t:PresetName>' % _onv_esc(name) if name else '')
+                      + ('<t:PresetToken>%s</t:PresetToken>' % _onv_esc(tok) if tok else ''))
+        e = _onv_all(r, 'PresetToken')
+        return (e[0].text or '').strip() if e else tok
+
+    def track_support(self):
+        """Ce que le suivi automatique exige : déplacement relatif au champ de vision et état du mouvement."""
+        fov = move = None
+        try:
+            r = self._ptz('GetConfigurationOptions', '<t:ConfigurationToken>%s</t:ConfigurationToken>' % _onv_esc(self.cfgtok))
+            fov = any('TranslationSpaceFov' in (u.text or '') for s in _onv_all(r, 'RelativePanTiltTranslationSpace') for u in _onv_all(s, 'URI'))
+        except _CamOnvifError:
+            pass
+        try:
+            cap = _onv_all(self._ptz('GetServiceCapabilities'), 'Capabilities')
+            move = any(str(e.get('MoveStatus') or '').lower() in ('true', '1') for e in cap)
+        except _CamOnvifError:
+            pass
+        return {'fov': fov, 'move': move}
+
+
+_CAM_ONV = {}        # caméra → (réglages, session)
+_CAM_ONV_BAD = {}    # caméra → (réglages, jusqu'à quand ne plus essayer, raison)
+
+
+def _cam_onv(c, force=False):
+    ov = _cam_onvif(c)
+    if not ov:
+        raise _CamOnvifError('caméra non motorisée')
+    bad = _CAM_ONV_BAD.get(c['id'])
+    if bad and bad[0] == ov and bad[1] > _login_time.time() and not force:
+        raise _CamOnvifError(bad[2])
+    cur = _CAM_ONV.get(c['id'])
+    if not cur or cur[0] != ov:
+        cur = _CAM_ONV[c['id']] = (ov, _CamOnvif(*ov))
+    try:
+        cur[1].open()
+    except _CamOnvifError as e:
+        _CAM_ONV_BAD[c['id']] = (ov, _login_time.time() + 60, str(e))
+        raise
+    _CAM_ONV_BAD.pop(c['id'], None)
+    return cur[1]
+
+
+_CAM_PRE = {}   # caméra → (heure, positions) : évite de relire la liste à chaque étape d'une patrouille
+
+
+def _cam_presets(c, fresh=False):
+    hit = _CAM_PRE.get(c['id'])
+    if hit and not fresh and hit[2] == _cam_onvif(c) and _login_time.time() - hit[0] < 600:
+        return hit[1]
+    l = _cam_onv(c).presets()
+    _CAM_PRE[c['id']] = (_login_time.time(), l, _cam_onvif(c))
+    return l
+
+
+def _cam_goto(c, key):
+    """Va à une position ; par le moteur si la caméra ne répond pas directement."""
+    err = None
+    try:
+        onv = _cam_onv(c)
+        p = [x for x in _cam_presets(c) if x['k'] == key] or [x for x in _cam_presets(c, True) if x['k'] == key]
+        if p:
+            onv.goto(p[0]['tok'])
+            return
+        err = ValueError('Cette position n’existe plus dans la caméra.')
+    except _CamOnvifError:
+        pass
+    if err:
+        raise err
+    _cam_ws_send('%s/ptz' % c['id'], 'preset_' + key)
+
+
+_CAM_STOPT = {}   # caméra → minuterie d'arrêt : si l'ordre d'arrêt se perd (réseau, onglet fermé), la caméra ne tourne pas sans fin
+
+
+def _cam_move(c, cmd, speed):
+    cid = c['id']
+    t = _CAM_STOPT.pop(cid, None)
+    if t:
+        t.cancel()
+    d = {'MOVE_LEFT': (-1, 0, 0), 'MOVE_RIGHT': (1, 0, 0), 'MOVE_UP': (0, 1, 0), 'MOVE_DOWN': (0, -1, 0), 'ZOOM_IN': (0, 0, 1), 'ZOOM_OUT': (0, 0, -1)}.get(cmd)
+    try:
+        onv = _cam_onv(c)
+        if d:
+            onv.move(*[x * speed for x in d])
+        else:
+            onv.stop()
+    except _CamOnvifError:
+        _cam_ws_send('%s/ptz' % cid, cmd)
+    if d:
+        t = _threading.Timer(20, lambda: _cam_quiet(_cam_move, c, 'STOP', speed))
+        t.daemon = True
+        _CAM_STOPT[cid] = t
+        t.start()
+
+
+def _cam_quiet(fn, *a):
+    try:
+        return fn(*a)
+    except Exception:
+        return None
+
+
+_CAM_PRE_AUTO = re.compile(r'^(?:preset|position|point|pos|p)?[ _.\-]*\d+$', re.I)   # emplacement jamais nommé (« preset014 »)
+
+
+def _cam_ptz_info(c):
+    """Tout ce que montre le panneau d'une caméra motorisée."""
+    names = c.get('names') if isinstance(c.get('names'), dict) else {}
+    out = {'direct': False, 'why': '', 'presets': [], 'support': {'fov': None, 'move': None}}
+    try:
+        l = _cam_presets(c, True)
+        out['direct'] = True
+        out['support'] = _cam_onv(c).track_support()
+    except _CamOnvifError as e:
+        out['why'] = str(e)
+        inf = _cam_json('/api/%s/ptz/info' % c['id'], timeout=15)
+        if not inf.get('features') and not inf.get('presets'):
+            raise RuntimeError(str(e))
+        l = [{'k': str(p), 'name': str(p), 'tok': '', 'dup': False} for p in inf.get('presets') or []]
+        out['support']['fov'] = 'pt-r-fov' in (inf.get('features') or [])
+    out['presets'] = [{'k': p['k'], 'label': names.get(p['k']) or p['name'], 'auto': p['k'] not in names and bool(_CAM_PRE_AUTO.match(p['name'])), 'dup': p['dup']} for p in l]
+    return out
+
+
+def _cam_engine_track(cid):
+    """État réel du suivi dans le moteur : (en marche ou refusé, mesures de calibration), None si inconnu."""
+    a = ((((_cam_json('/api/config', timeout=10).get('cameras') or {}).get(cid) or {}).get('onvif') or {}).get('autotracking')) or {}
+    return a.get('enabled'), _cam_weights(a.get('movement_weights'))
+
+
+def _cam_weights(v):
+    import math
+    try:
+        l = [float(x) for x in (v.split(',') if isinstance(v, str) else (v or []))]
+    except (TypeError, ValueError):
+        return ''
+    return ', '.join(repr(x) for x in l) if len(l) == 6 and all(math.isfinite(x) for x in l) else ''
+
+
+def _cam_absorb(cams):
+    """Le moteur affine ses mesures de calibration et les écrit dans sa configuration : on les reprend avant de la remplacer."""
+    if not any(_cam_track(c)['on'] for c in cams):
+        return
+    try:
+        live = _cam_json('/api/config', timeout=10).get('cameras') or {}
+    except (RuntimeError, ValueError):
+        return
+    for c in cams:
+        if c.get('calib') == 'run' or not c.get('weights'):   # calibration à refaire : les anciennes mesures ne doivent pas revenir
+            continue
+        w = _cam_weights((((live.get(c['id']) or {}).get('onvif') or {}).get('autotracking') or {}).get('movement_weights'))
+        if w:
+            c['weights'] = w
+
+
+# ── Patrouille : Desktroo enchaîne les positions, et s'efface dès que quelqu'un est en vue ──
+_CAM_PAT = {}
+
+
+def _cam_pat_hours(p, now=None):
+    if not p['from']:
+        return True
+    hm = _login_time.strftime('%H:%M', _login_time.localtime(now))
+    return p['from'] <= hm < p['to'] if p['from'] < p['to'] else (hm >= p['from'] or hm < p['to'])
+
+
+def _cam_pat_state(cid):
+    return _CAM_PAT.setdefault(cid, {'i': -1, 'until': 0.0, 'hold': 0.0, 'manual': 0.0, 'redo': False, 'why': '', 'cur': '', 'err': '', 'seen': {}})
+
+
+def _cam_pat_public(c):
+    p = _cam_patrol(c)
+    if not p['on']:
+        return {'why': 'off'}
+    st = _cam_pat_state(c['id'])
+    now = _login_time.time()
+    left = {'manual': st['manual'], 'seen': st['hold'], 'go': st['until']}.get(st['why'], now) - now
+    return {'why': st['why'] or 'wait', 'cur': st['cur'], 'i': st['i'], 'n': len(p['steps']), 'left': max(0, int(left)), 'err': st['err']}
+
+
+def _cam_patrol_tick():
+    """Un passage sur toutes les caméras en patrouille ; renvoie False s'il n'y en a aucune."""
+    if STORE_CAM_ID not in store_installed_get():
+        return False
+    cams = [c for c in _cam_list() if c.get('on', True) is not False and _cam_onvif(c) and _cam_patrol(c)['on']]
+    for k in [k for k in _CAM_PAT if k not in [c['id'] for c in cams]]:
+        _CAM_PAT.pop(k, None)
+    if not cams:
+        return False
+    now = _login_time.time()
+    seen, engine = {}, True
+    watch = [c for c in cams if c.get('detect')]
+    if watch:
+        try:
+            ev = _cam_json('/api/events?in_progress=1&include_thumbnails=0&limit=50&cameras=' + ','.join(c['id'] for c in watch), timeout=6)
+            for e in ev if isinstance(ev, list) else []:
+                if isinstance(e, dict) and not e.get('end_time'):
+                    seen.setdefault(str(e.get('camera') or ''), []).append((str(e.get('id') or ''), str(e.get('label') or '')))
+        except (RuntimeError, ValueError):
+            engine = False
+    for c in cams:
+        p, t, st = _cam_patrol(c), _cam_track(c), _cam_pat_state(c['id'])
+        tracking = _cam_track_active(c)
+        labels = t['objects'] if tracking else ['person']
+        ids = [i for i, l in seen.get(c['id'], []) if l in labels]
+        st['seen'] = {i: st['seen'].get(i, now) for i in ids}
+        if c.get('calib') == 'run':
+            st['why'] = 'calib'
+            continue
+        if not _cam_pat_hours(p, now):
+            st['why'] = 'hours'
+            continue
+        if c.get('detect') and not engine:   # moteur muet : on ne sait pas si quelqu'un est en vue, la caméra ne bouge pas
+            st['why'] = 'engine'
+            continue
+        # au-delà de cinq minutes, le même objet immobile (silhouette, mannequin…) ne bloque plus la ronde
+        if any(now - st['seen'][i] < 300 for i in ids):
+            st['hold'] = now + (t['delay'] + 8 if tracking else 10)
+            if st['why'] == 'go':
+                st['redo'] = True
+        if st['hold'] > now:
+            st['why'] = 'seen'
+            continue
+        if st['manual'] > now:
+            st['why'] = 'manual'
+            continue
+        if st['why'] == 'go' and st['until'] > now:
+            continue
+        n = len(p['steps'])
+        st['i'] = (st['i'] if st['redo'] and 0 <= st['i'] < n else st['i'] + 1) % n
+        st['redo'] = False
+        step = p['steps'][st['i']]
+        st['cur'], st['why'] = step['p'], 'go'
+        try:
+            _cam_goto(c, step['p'])
+            st['err'] = ''
+            st['until'] = _login_time.time() + step['s'] + 4   # quatre secondes de trajet
+        except Exception as e:
+            st['err'] = str(e)[:160]
+            st['until'] = _login_time.time() + (5 if isinstance(e, ValueError) and n > 1 else 30)
+    return True
+
+
+def _cam_patrol_loop():
+    _login_time.sleep(45)
+    while True:
+        busy = _cam_quiet(_cam_patrol_tick)
+        _login_time.sleep(2 if busy else 10)
+
+
+# ── Calibration du suivi : le moteur mesure la vitesse des moteurs à son démarrage, puis Desktroo garde ses mesures ──
+def _cam_calib_tick():
+    if not any(c.get('calib') == 'run' for c in _cam_list()):
+        return False
+    done = {}
+    now = _login_time.time()
+    for c in [c for c in _cam_list() if c.get('calib') == 'run']:
+        age = now - float(c.get('calib_ts') or 0)
+        if age < 30:
+            continue
+        try:
+            on, w = _cam_engine_track(c['id'])
+            if w:
+                done[c['id']] = ('ok', w)
+            elif on is False:
+                done[c['id']] = ('refused', '')
+        except (RuntimeError, ValueError):
+            pass   # le moteur ne répond pas pendant la calibration
+        if c['id'] not in done and age > _CAM_CALIB_MAX:
+            done[c['id']] = ('fail', '')
+    if done:
+        with _CAM_LOCK:
+            cams = _cam_list()
+            for c in cams:
+                if c['id'] in done and c.get('calib') == 'run':
+                    c['calib'], w = done[c['id']]
+                    if w:
+                        c['weights'] = w
+            try:   # sans redémarrage : la calibration ne doit pas recommencer au prochain démarrage du moteur
+                _cam_push(cams, restart=False)
+                _cam_save_list(cams)
+            except RuntimeError:   # moteur muet : l'empreinte reste l'ancienne, la configuration repartira à la prochaine ouverture
+                _cam_store(cams)
+    return True
+
+
+def _cam_calib_loop():
+    _login_time.sleep(20)
+    while True:
+        busy = _cam_quiet(_cam_calib_tick)
+        _login_time.sleep(6 if busy else 15)
 
 
 def _cam_ws_send(topic, payload):
@@ -14984,11 +15489,23 @@ def _cam_config(cams):
         ov = _cam_onvif(c)
         if ov:
             o += ['    onvif:', '      host: %s' % _cam_yaml_str(ov[0]), '      port: %d' % ov[1], '      user: %s' % _cam_yaml_str(ov[2]), '      password: %s' % _cam_yaml_str(ov[3])]
+            if _cam_track_active(c):
+                t = _cam_track(c)
+                o += ['      autotracking:', '        enabled: true', '        zooming: %s' % t['zoom'], '        zoom_factor: %s' % t['factor'], '        track:']
+                o += ['          - %s' % x for x in t['objects']]
+                o += ['        required_zones:', '          - %s' % _CAM_ZONE, '        return_preset: %s' % _cam_yaml_str(t['ret']), '        timeout: %d' % t['delay'],
+                      '        calibrate_on_startup: %s' % ('true' if c.get('calib') == 'run' else 'false')]
+                if c.get('weights') and c.get('calib') != 'run':
+                    o.append('        movement_weights: %s' % _cam_yaml_str(c['weights']))
+                # le moteur exige une zone de départ : toute l'image sauf un liseré en haut et sur les côtés
+                o += ['    zones:', '      %s:' % _CAM_ZONE, '        coordinates: 0.03,0.03,0.97,0.03,0.97,1,0.03,1']
         o += ['    detect:', '      enabled: %s' % ('true' if c.get('detect') else 'false')]
         o += ['    record:', '      enabled: %s' % ('true' if rec != 'off' else 'false')]
         if rec != 'off':
             o += ['      continuous:', '        days: %d' % (days if rec == 'continuous' else 0), '      motion:', '        days: %d' % days]
         objs = [x for x in (c.get('objects') or _CAM_OBJ_DEFAULT) if x in _CAM_OBJ_ALLOWED] or list(_CAM_OBJ_DEFAULT)
+        if _cam_track_active(c):
+            objs += [x for x in _cam_track(c)['objects'] if x not in objs]
         sv = _CAM_SENS.get(c.get('sens'), _CAM_SENS['normal'])
         o += ['    motion:', '      threshold: %d' % sv[0], '      contour_area: %d' % sv[1],
               '    objects:', '      track:'] + ['        - %s' % x for x in objs] + ['      filters:']
@@ -15022,6 +15539,7 @@ def _cam_json(path, **kw):
 
 def _cam_push(cams, restart=True):
     """Écrit la configuration dans Frigate (qui la valide) ; ValueError avec son message si elle est refusée."""
+    _cam_absorb(cams)
     txt = _cam_config(cams)
     st, _ct, raw = _cam_http('POST', '/api/config/save?save_option=' + ('restart' if restart else 'saveonly'), txt.encode('utf-8'), 'text/plain', timeout=60)
     if st != 200:
@@ -15042,7 +15560,8 @@ def _cam_public(c):
     return {'id': c['id'], 'name': c.get('name') or c['id'], 'url': _cam_mask(c['url']), 'sub': _cam_mask(c.get('sub') or ''), 'record': c.get('record', 'motion'),
             'detect': bool(c.get('detect')), 'days': int(c.get('days') or 7), 'on': c.get('on', True) is not False, 'battery': bool(c.get('battery')),
             'objects': [x for x in (c.get('objects') or _CAM_OBJ_DEFAULT) if x in _CAM_OBJ_ALLOWED], 'sens': c.get('sens') if c.get('sens') in _CAM_SENS else 'normal', 'sms': bool(c.get('sms')),
-            'ptz': bool(c.get('ptz')), 'onvif_port': int(c.get('onvif_port') or 80), 'onvif_user': c.get('onvif_user') or '', 'onvif_pw': bool(c.get('onvif_pass'))}
+            'ptz': bool(c.get('ptz')), 'onvif_port': int(c.get('onvif_port') or 80), 'onvif_user': c.get('onvif_user') or '', 'onvif_pw': bool(c.get('onvif_pass')),
+            'track': dict(_cam_track(c), active=_cam_track_active(c), calib=c.get('calib') or '', weights=bool(c.get('weights'))), 'patrol': _cam_patrol(c)}
 
 
 _CAM_SCAN_PY = r"""
@@ -15147,6 +15666,153 @@ def _cam_alert_loop():
         _login_time.sleep(20)
 
 
+def _cam_ptz_api(action, b):
+    """Panneau d'une caméra motorisée : ordres, positions, suivi automatique, patrouille."""
+    cid = str(b.get('id') or '')
+    cam = [c for c in _cam_list() if c['id'] == cid and _cam_onvif(c)]
+    if not cam:
+        return 404, {'ok': False, 'error': 'Cette caméra n’est pas réglée comme motorisée.'}
+    cam = cam[0]
+
+    def edit(fn, push=False):
+        """Modifie la caméra dans la liste enregistrée, puis la renvoie telle que l'interface la voit."""
+        with _CAM_LOCK:
+            cams = _cam_list()
+            cur = [c for c in cams if c['id'] == cid]
+            if not cur:
+                raise ValueError('Caméra inconnue.')
+            fn(cur[0])
+            if push:
+                _cam_push(cams)
+                _cam_save_list(cams)
+            else:
+                _cam_store(cams)
+        return cur[0]
+
+    def keys():
+        try:
+            return _cam_presets(cam)
+        except _CamOnvifError:
+            return [{'k': str(p), 'dup': False} for p in _cam_json('/api/%s/ptz/info' % cid, timeout=15).get('presets') or []]
+
+    if action == 'ptz':
+        cmd = str(b.get('cmd') or '')
+        if not _CAM_PTZ_CMD.match(cmd):
+            return 400, {'ok': False, 'error': 'Commande inconnue.'}
+        if _cam_patrol(cam)['on']:   # commande à la main : la ronde attend deux minutes
+            st = _cam_pat_state(cid)
+            st['manual'], st['redo'] = _login_time.time() + 120, True
+        if cmd.startswith('preset_'):
+            _cam_goto(cam, cmd[7:])
+        else:
+            try:
+                speed = max(0.05, min(1.0, float(b.get('speed') or 0.5)))
+            except (TypeError, ValueError):
+                speed = 0.5
+            _cam_move(cam, cmd, speed)
+        return 200, {'ok': True}
+    if action == 'ptz_status':
+        return 200, {'ok': True, 'patrol': _cam_pat_public(cam), 'cam': _cam_public(cam)}
+    if action == 'ptz_info':
+        if b.get('retry'):
+            _CAM_ONV_BAD.pop(cid, None)
+        try:
+            info = _cam_ptz_info(cam)
+        except RuntimeError as e:
+            return 200, {'ok': True, 'fail': 'La caméra ne répond pas en ONVIF (%s). Vérifiez le port ONVIF, l’identifiant et le mot de passe.' % str(e)[:120], 'cam': _cam_public(cam), 'patrol': _cam_pat_public(cam)}
+        if _cam_track_active(cam) and cam.get('calib') != 'run':
+            try:
+                info['engine'] = _cam_engine_track(cid)[0]   # False : le moteur a refusé cette caméra à son démarrage
+            except (RuntimeError, ValueError):
+                info['engine'] = None
+        return 200, {'ok': True, 'info': info, 'cam': _cam_public(cam), 'patrol': _cam_pat_public(cam)}
+    if action == 'ptz_name':
+        k, label = str(b.get('p') or '')[:80], re.sub(r'[\x00-\x1f]+', ' ', str(b.get('label') or '')).strip()[:40]
+        if not k:
+            return 400, {'ok': False, 'error': 'Position inconnue.'}
+
+        def fn(c):
+            names = dict(c.get('names') if isinstance(c.get('names'), dict) else {})
+            names.pop(k, None)
+            if label:
+                names[k] = label
+            c['names'] = names
+        edit(fn)
+        return 200, {'ok': True}
+    if action == 'ptz_store':
+        label = re.sub(r'[\x00-\x1f]+', ' ', str(b.get('label') or '')).strip()[:40]
+        if not label:
+            return 400, {'ok': False, 'error': 'Donnez un nom à la position.'}
+        import unicodedata as _ud
+        slot = str(b.get('p') or '')
+        try:
+            onv = _cam_onv(cam, force=True)
+            l = _cam_presets(cam, True)
+            if slot:
+                tgt = [p for p in l if p['k'] == slot]
+                if not tgt:
+                    return 400, {'ok': False, 'error': 'Cette position n’existe plus dans la caméra.'}
+                tok = onv.set_preset(tgt[0]['name'], tgt[0]['tok']) or tgt[0]['tok']
+            else:
+                # nom sans accents dans la caméra (beaucoup les refusent) ; le vrai nom reste dans Desktroo
+                base = re.sub(r'[^A-Za-z0-9]+', '_', _ud.normalize('NFKD', label).encode('ascii', 'ignore').decode()).strip('_')[:20] or 'position'
+                nm, n = base, 2
+                while nm.lower() in [p['k'] for p in l]:
+                    nm, n = '%s_%d' % (base, n), n + 1
+                tok = onv.set_preset(nm)
+            l2 = _cam_presets(cam, True)
+        except _CamOnvifError as e:
+            return 200, {'ok': False, 'error': 'La caméra a refusé d’enregistrer la position (%s). Si sa mémoire est pleine, choisissez un emplacement existant.' % str(e)[:100]}
+        new = [p for p in l2 if p['tok'] == tok] or [p for p in l2 if p['k'] not in [x['k'] for x in l]]
+        if not new:
+            return 200, {'ok': False, 'error': 'La caméra n’a pas gardé la position. Choisissez un emplacement existant.'}
+
+        def fn(c):
+            names = dict(c.get('names') if isinstance(c.get('names'), dict) else {})
+            names[new[0]['k']] = label
+            c['names'] = names
+        edit(fn)
+        return 200, {'ok': True, 'p': new[0]['k']}
+    if action == 'ptz_patrol':
+        want = b.get('patrol') if isinstance(b.get('patrol'), dict) else {}
+        p = _cam_patrol({'patrol': want})
+        if want.get('on') and not p['steps']:
+            return 400, {'ok': False, 'error': 'Ajoutez au moins une position à la patrouille.'}
+        c = edit(lambda c: c.__setitem__('patrol', p))
+        _CAM_PAT.pop(cid, None)
+        return 200, {'ok': True, 'cam': _cam_public(c), 'patrol': _cam_pat_public(c)}
+    if action == 'ptz_track':
+        t = _cam_track({'track': b.get('track')})
+        if t['on']:
+            if not t['ret']:
+                return 400, {'ok': False, 'error': 'Choisissez la position où revenir après un suivi.'}
+            if t['ret'] not in [p['k'] for p in keys() if not p['dup']]:
+                return 400, {'ok': False, 'error': 'Cette position n’existe plus dans la caméra.'}
+
+        def fn(c):
+            old = _cam_track(c)
+            c['track'] = t
+            if t['on']:
+                c['detect'] = True
+            if t['zoom'] != old['zoom']:   # les mesures dépendent du zoom
+                c.pop('weights', None)
+                c.pop('calib', None)
+            if not t['on'] and c.get('calib') == 'run':
+                c.pop('calib', None)
+        c = edit(fn, push=True)
+        return 200, {'ok': True, 'cam': _cam_public(c)}
+    if action == 'ptz_calib':
+        if not _cam_track_active(cam):
+            return 400, {'ok': False, 'error': 'Activez d’abord le suivi automatique.'}
+
+        def fn(c):
+            c.pop('weights', None)
+            c['calib'], c['calib_ts'] = 'run', _login_time.time()
+        c = edit(fn, push=True)
+        return 200, {'ok': True, 'cam': _cam_public(c)}
+    return 400, {'ok': False, 'error': 'Action inconnue.'}
+
+
 def store_cameras_api(body):
     """{ action: state | cam_save | cam_del | cam_test | events | event_del } → { ok, ... }."""
     if STORE_CAM_ID not in store_installed_get():
@@ -15170,8 +15836,7 @@ def store_cameras_api(body):
                     if cams and f.get('cfg') != h and _CAM_LOCK.acquire(False):
                         try:
                             _cam_push(cams)
-                            f['cfg'] = h
-                            _store_fields_set(STORE_CAM_ID, f)
+                            _cam_save_list(cams)
                             out['up'] = False
                         finally:
                             _CAM_LOCK.release()
@@ -15182,21 +15847,8 @@ def store_cameras_api(body):
             return 200, out
         if action == 'cam_scan':
             return 200, {'ok': True, 'found': _cam_scan()}
-        if action in ('ptz', 'ptz_info'):
-            cid = str(b.get('id') or '')
-            cam = [c for c in _cam_list() if c['id'] == cid and c.get('ptz') and not c.get('battery')]
-            if not cam:
-                return 404, {'ok': False, 'error': 'Cette caméra n’est pas réglée comme motorisée.'}
-            if action == 'ptz_info':
-                try:
-                    return 200, {'ok': True, 'info': _cam_json('/api/%s/ptz/info' % cid, timeout=15)}
-                except RuntimeError as e:
-                    return 200, {'ok': False, 'error': 'Le moteur n’a pas pu interroger la caméra en ONVIF (%s). Vérifiez le port ONVIF, l’identifiant et le mot de passe.' % e}
-            cmd = str(b.get('cmd') or '')
-            if not _CAM_PTZ_CMD.match(cmd):
-                return 400, {'ok': False, 'error': 'Commande inconnue.'}
-            _cam_ws_send('%s/ptz' % cid, cmd)
-            return 200, {'ok': True}
+        if action.startswith('ptz'):
+            return _cam_ptz_api(action, b)
         if action == 'cam_save':
             name = str(b.get('name') or '').strip()[:40]
             url = str(b.get('url') or '').strip()
@@ -15236,6 +15888,11 @@ def store_cameras_api(body):
                        'ptz': bool(b.get('ptz')) and not url.startswith('tapo://'), 'onvif_port': max(1, min(65535, int(b.get('onvif_port') or 80))),
                        'onvif_user': str(b.get('onvif_user') or '').strip()[:60],
                        'onvif_pass': str(b.get('onvif_pass') or '')[:100] or ((cur or {}).get('onvif_pass') or '')}
+                if cur:   # réglages faits dans le panneau de la caméra motorisée
+                    new.update({k: cur[k] for k in ('names', 'track', 'patrol', 'weights', 'calib', 'calib_ts') if k in cur})
+                    if _cam_onvif(new) and _cam_onvif(cur) and _cam_onvif(new)[0] != _cam_onvif(cur)[0]:   # autre caméra : ses moteurs n'ont pas été mesurés
+                        new.pop('weights', None)
+                        new.pop('calib', None)
                 nl = [new if c['id'] == cid else c for c in cams] + ([] if cur else [new])
                 _cam_push(nl)
                 _cam_save_list(nl)
@@ -21469,6 +22126,8 @@ def _share_bypass_boot():
 _threading.Thread(target=_share_bypass_boot, name='share-bypass', daemon=True).start()   # MDM-SHARE-BYPASS-V1
 _threading.Thread(target=_upd_sms_loop, name='update-sms', daemon=True).start()   # MDM-UPD-SMS-V1
 _threading.Thread(target=_cam_alert_loop, name='camera-alerts', daemon=True).start()   # SMS quand une caméra voit une personne
+_threading.Thread(target=_cam_patrol_loop, name='camera-patrol', daemon=True).start()   # MDM-CAM-PTZ-V1
+_threading.Thread(target=_cam_calib_loop, name='camera-calib', daemon=True).start()   # MDM-CAM-PTZ-V1
 
 # MDM-STORE-V1 : réseau des apps et bloc nginx /a/
 _threading.Thread(target=_store_boot, name='store-boot', daemon=True).start()

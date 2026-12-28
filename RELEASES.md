@@ -3,7 +3,7 @@
 Ce qui change à chaque version. Chaque point est écrit pour ce qu'il vous apporte ;
 la ligne grise en dessous donne le détail technique, quand il y en a un.
 
-## 3.1.16 — 10 décembre 2026
+## 3.1.16 — à paraître
 
 ### Nouveau
 - **Port SSH de TrueNAS au choix.** L'assistant d'installation demande le port SSH, prérempli avec celui de TrueNAS, et règle TrueNAS si vous en choisissez un autre. Une fois Desktroo installé, changez-le dans Services › SSH : TrueNAS passe sur le nouveau port et Desktroo le suit tout seul (terminal, conteneurs, machines virtuelles). S'il n'arrive pas à s'y connecter, l'ancien port est remis. Un port changé directement dans l'interface de TrueNAS est repris au démarrage suivant du bureau.
